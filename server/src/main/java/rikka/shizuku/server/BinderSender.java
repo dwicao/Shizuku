@@ -51,7 +51,7 @@ public class BinderSender {
     private static final long[] RETRY_DELAYS_MS = {1_000L, 3_000L, 9_000L, 27_000L};
 
     private static final ScheduledExecutorService RETRY_EXECUTOR =
-            Executors.newCachedThreadPool(runnable -> {
+            Executors.newScheduledThreadPool(2, runnable -> {
                 Thread thread = new Thread(runnable, "BinderSender-retry");
                 thread.setDaemon(true);
                 return thread;
