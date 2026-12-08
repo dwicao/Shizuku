@@ -70,7 +70,28 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
     // resolved from CLASSPATH.
     private static final String REQUEST_PERMISSION_ACTION;
 
+    private static final String PERMISSION_MANAGER_NAME = "moe.shizuku.manager.permission.MANAGER";
+
     static {
+        String packageName = resolveManagerPackageName();
+        MANAGER_APPLICATION_ID = packageName;
+        REQUEST_PERMISSION_ACTION = (packageName != null)
+                ? packageName + ".intent.action.REQUEST_PERMISSION"
+                : "moe.shizuku.privileged.api.intent.action.REQUEST_PERMISSION";
+    }
+
+    /**
+     * Derives the manager package from CLASSPATH (the installed APK path,
+     * e.g. .../moe.dwicao.shizuku-<random>/base.apk). That parse breaks when
+     * the server is started "the other way" — a copied/extracted APK path
+     * such as .../shizuku-v13.12.0-dwicao.apk yields "shizuku" — which then
+     * silently disables the manager checks and permission confirmation
+     * (stored as "Manager not found... Revoke permission") while the server
+     * otherwise runs. Validate the parsed name really is an installed
+     * package requesting the manager permission, and fall back to the known
+     * manager ids before giving up and keeping the parsed value.
+     */
+    private static String resolveManagerPackageName() {
         String packageName = null;
         try {
             String apk = System.getenv("CLASSPATH");
@@ -92,10 +113,34 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         } catch (Throwable tr) {
             LOGGER.w("Couldn't get manager package name from CLASSPATH", tr);
         }
-        MANAGER_APPLICATION_ID = packageName;
-        REQUEST_PERMISSION_ACTION = (packageName != null)
-                ? packageName + ".intent.action.REQUEST_PERMISSION"
-                : "moe.shizuku.privileged.api.intent.action.REQUEST_PERMISSION";
+        if (isManagerPackage(packageName)) {
+            return packageName;
+        }
+        for (String candidate : new String[]{"moe.dwicao.shizuku", "moe.shizuku.privileged.api"}) {
+            if (isManagerPackage(candidate)) {
+                LOGGER.w("CLASSPATH manager '" + packageName + "' is not an installed manager, using '" + candidate + "'");
+                return candidate;
+            }
+        }
+        LOGGER.w("No installed manager package found; keeping CLASSPATH value '" + packageName + "'");
+        return packageName;
+    }
+
+    private static boolean isManagerPackage(String candidate) {
+        if (candidate == null || candidate.isEmpty())
+            return false;
+        try {
+            PackageInfo pi = Android17Compat.getPackageInfo(candidate, PackageManager.GET_PERMISSIONS, 0);
+            if (pi == null || pi.requestedPermissions == null)
+                return false;
+            for (String permission : pi.requestedPermissions) {
+                if (PERMISSION_MANAGER_NAME.equals(permission))
+                    return true;
+            }
+            return false;
+        } catch (Throwable tr) {
+            return false;
+        }
     }
 
 
@@ -587,7 +632,12 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
             packages
                 .parallel()
                 .forEach(pi -> {
-                    sendBinderToUserApp(binder, pi.packageName, userId);
+                    if (!sendBinderToUserApp(binder, pi.packageName, userId)) {
+                        // e.g. the app process was cached-frozen at sweep
+                        // time; retry with backoff instead of leaving this
+                        // client without a binder until its process dies.
+                        BinderSender.schedulePackageRetry(pi.packageName, userId);
+                    }
                 });
             LOGGER.i("sent binders");
         } catch (Throwable tr) {

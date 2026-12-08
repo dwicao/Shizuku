@@ -27,7 +27,7 @@ subprojects { subproject ->
 }
 
 def gitCommitCount = Integer.parseInt("git rev-list --count HEAD".execute([], project.rootDir).text.trim())
-def baseVersionName = "13.11.0"
+def baseVersionName = "13.12.0"
 def isBeta = project.hasProperty("beta")
 // `./gradlew :manager:assembleRelease -Pcompat` builds the Samsung/Android 13 compatibility
 // variant: same code and certificate, but the original package name that those devices accept.

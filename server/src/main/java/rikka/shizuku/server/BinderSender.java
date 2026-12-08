@@ -10,12 +10,20 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.RemoteException;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.text.TextUtils;
 
 import androidx.annotation.RequiresApi;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import kotlin.collections.ArraysKt;
 import rikka.hidden.compat.ActivityManagerApis;
@@ -32,6 +40,26 @@ public class BinderSender {
     private static final String PERMISSION_MANAGER = "moe.shizuku.manager.permission.MANAGER";
     private static final String PERMISSION = "moe.shizuku.manager.permission.API_V23";
 
+    // Binder delivery used to be fire-and-forget: the pid/uid was recorded as
+    // "seen" before the first attempt, so a single transient failure (the app
+    // process frozen in the cached state, its provider not published yet, or
+    // the server started while the app was in the background) meant the binder
+    // never arrived for the rest of that process's lifetime — the app then
+    // reported Shizuku as not running although the server was up. Delivery is
+    // now recorded only on success, and pid/package failures are retried with
+    // backoff while the process is alive.
+    private static final long[] RETRY_DELAYS_MS = {1_000L, 3_000L, 9_000L, 27_000L};
+
+    private static final ScheduledExecutorService RETRY_EXECUTOR =
+            Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "BinderSender-retry");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    private static final ConcurrentHashMap<Integer, ScheduledFuture<?>> PENDING_RETRIES =
+            new ConcurrentHashMap<>();
+
     private static ShizukuService sShizukuService;
 
     private static class ProcessObserver extends ProcessObserverAdapter {
@@ -42,14 +70,15 @@ public class BinderSender {
         public void onForegroundActivitiesChanged(int pid, int uid, boolean foregroundActivities) throws RemoteException {
             LOGGER.d("onForegroundActivitiesChanged: pid=%d, uid=%d, foregroundActivities=%s", pid, uid, foregroundActivities ? "true" : "false");
 
+            if (!foregroundActivities) {
+                return;
+            }
             synchronized (PID_LIST) {
-                if (PID_LIST.contains(pid) || !foregroundActivities) {
+                if (PID_LIST.contains(pid)) {
                     return;
                 }
-                PID_LIST.add(pid);
             }
-
-            sendBinder(uid, pid);
+            attemptSendBinder(uid, pid);
         }
 
         @Override
@@ -62,6 +91,7 @@ public class BinderSender {
                     PID_LIST.remove(index);
                 }
             }
+            cancelRetry(pid);
         }
 
         @Override
@@ -72,10 +102,8 @@ public class BinderSender {
                 if (PID_LIST.contains(pid)) {
                     return;
                 }
-                PID_LIST.add(pid);
             }
-
-            sendBinder(uid, pid);
+            attemptSendBinder(uid, pid);
         }
     }
 
@@ -120,11 +148,17 @@ public class BinderSender {
                     LOGGER.v("Uid %d already starts", uid);
                     return;
                 }
-                UID_LIST.add(uid);
-                LOGGER.v("Uid %d starts", uid);
             }
-
-            sendBinder(uid, -1);
+            // Recorded below only on success (see attemptSendBinder); a failed
+            // uid-based attempt is retried on the next uid event instead of a
+            // timer, so we never resurrect a stopped app just to retry.
+            if (attemptSendBinder(uid, -1)) {
+                synchronized (UID_LIST) {
+                    if (!UID_LIST.contains(uid)) {
+                        UID_LIST.add(uid);
+                    }
+                }
+            }
         }
 
         private void uidGone(int uid) {
@@ -138,10 +172,124 @@ public class BinderSender {
         }
     }
 
-    private static void sendBinder(int uid, int pid) throws RemoteException {
+    /**
+     * Attempts one delivery. On success the pid/uid is recorded as delivered
+     * (pid-based callers record into PID_LIST here, uid-based into UID_LIST by
+     * the caller). On failure a pid-based attempt schedules backoff retries
+     * while the process stays alive; uid-based attempts rely on later events.
+     *
+     * @return true if the binder was handed to a client/manager provider.
+     */
+    private static boolean attemptSendBinder(int uid, int pid) {
+        boolean delivered = false;
+        try {
+            delivered = sendBinder(uid, pid);
+        } catch (Throwable tr) {
+            LOGGER.e(tr, "sendBinder uid=%d pid=%d", uid, pid);
+        }
+        if (delivered) {
+            if (pid != -1) {
+                synchronized (ProcessObserver.PID_LIST) {
+                    if (!ProcessObserver.PID_LIST.contains(pid)) {
+                        ProcessObserver.PID_LIST.add(pid);
+                    }
+                }
+                cancelRetry(pid);
+            }
+        } else if (pid != -1) {
+            LOGGER.d("binder delivery to pid %d failed, scheduling retry", pid);
+            scheduleRetry(uid, pid, 0);
+        }
+        return delivered;
+    }
+
+    private static void scheduleRetry(int uid, int pid, int attempt) {
+        if (attempt >= RETRY_DELAYS_MS.length) {
+            LOGGER.w("giving up binder retry for pid %d after %d attempts", pid, attempt);
+            return;
+        }
+        ScheduledFuture<?> future = RETRY_EXECUTOR.schedule(() -> {
+            PENDING_RETRIES.remove(pid);
+            if (!isAlive(pid)) {
+                LOGGER.d("pid %d gone, cancel binder retry", pid);
+                return;
+            }
+            boolean delivered = false;
+            try {
+                delivered = sendBinder(uid, pid);
+            } catch (Throwable tr) {
+                LOGGER.e(tr, "binder retry uid=%d pid=%d", uid, pid);
+            }
+            if (delivered) {
+                synchronized (ProcessObserver.PID_LIST) {
+                    if (!ProcessObserver.PID_LIST.contains(pid)) {
+                        ProcessObserver.PID_LIST.add(pid);
+                    }
+                }
+                LOGGER.i("binder delivered to pid %d after retry", pid);
+            } else {
+                scheduleRetry(uid, pid, attempt + 1);
+            }
+        }, RETRY_DELAYS_MS[attempt], TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> previous = PENDING_RETRIES.put(pid, future);
+        if (previous != null && !previous.isDone()) {
+            previous.cancel(false);
+        }
+    }
+
+    private static void cancelRetry(int pid) {
+        ScheduledFuture<?> future = PENDING_RETRIES.remove(pid);
+        if (future != null) {
+            future.cancel(false);
+        }
+    }
+
+    private static boolean isAlive(int pid) {
+        try {
+            Os.kill(pid, 0);
+            return true;
+        } catch (ErrnoException e) {
+            // EPERM means the process exists but we may not signal it.
+            return e.errno != OsConstants.ESRCH;
+        } catch (Throwable tr) {
+            // Unexpected failure: be permissive so a retry still happens; the
+            // attempt count is bounded either way.
+            return true;
+        }
+    }
+
+    /**
+     * Queues bounded re-attempts for a package whose binder push failed during
+     * the server-start sweep (e.g. its process was cached-frozen at that
+     * moment). Called by ShizukuService.sendBinderToClient.
+     */
+    public static void schedulePackageRetry(String packageName, int userId) {
+        schedulePackageAttempt(packageName, userId, 0);
+    }
+
+    private static void schedulePackageAttempt(String packageName, int userId, int attempt) {
+        if (sShizukuService == null || attempt >= RETRY_DELAYS_MS.length) {
+            return;
+        }
+        RETRY_EXECUTOR.schedule(() -> {
+            boolean delivered = false;
+            try {
+                delivered = ShizukuService.sendBinderToUserApp(sShizukuService, packageName, userId);
+            } catch (Throwable tr) {
+                LOGGER.e(tr, "package binder retry %s", packageName);
+            }
+            if (delivered) {
+                LOGGER.i("binder delivered to %s after retry", packageName);
+            } else {
+                schedulePackageAttempt(packageName, userId, attempt + 1);
+            }
+        }, RETRY_DELAYS_MS[attempt], TimeUnit.MILLISECONDS);
+    }
+
+    private static boolean sendBinder(int uid, int pid) throws RemoteException {
         List<String> packages = PackageManagerApis.getPackagesForUidNoThrow(uid);
         if (packages.isEmpty())
-            return;
+            return false;
 
         LOGGER.d("sendBinder to uid %d: packages=%s", uid, TextUtils.join(", ", packages));
 
@@ -160,13 +308,16 @@ public class BinderSender {
 
                 if (granted) {
                     ShizukuService.sendBinderToManager(sShizukuService, userId);
-                    return;
+                    return true;
                 }
             } else if (ArraysKt.contains(pi.requestedPermissions, PERMISSION)) {
-                ShizukuService.sendBinderToUserApp(sShizukuService, packageName, userId);
-                return;
+                if (ShizukuService.sendBinderToUserApp(sShizukuService, packageName, userId)) {
+                    return true;
+                }
+                // Another package sharing this uid may still be deliverable.
             }
         }
+        return false;
     }
 
     public static void register(ShizukuService shizukuService) {
