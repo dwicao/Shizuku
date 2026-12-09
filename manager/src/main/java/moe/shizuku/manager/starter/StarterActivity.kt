@@ -148,13 +148,13 @@ class ViewModel(application: Application) : AndroidViewModel(application) {
         val tail = runCatching {
             withContext(Dispatchers.IO) {
                 if (root) {
-                    Shell.cmd("tail -n 40 /data/local/tmp/shizuku_server.log").exec().out.joinToString("\n")
+                    Shell.cmd("tail -n 150 /data/local/tmp/shizuku_server.log").exec().out.joinToString("\n")
                 } else {
                     val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
                     val sb = StringBuilder()
                     AdbClient("127.0.0.1", port, key).use { client ->
                         client.connect()
-                        client.command("shell:tail -n 40 /data/local/tmp/shizuku_server.log") { sb.append(String(it)) }
+                        client.command("shell:tail -n 150 /data/local/tmp/shizuku_server.log") { sb.append(String(it)) }
                     }
                     sb.toString()
                 }

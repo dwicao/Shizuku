@@ -282,7 +282,14 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
 
     private void scheduleManagerDelivery() {
         Thread thread = new Thread(() -> {
-            for (int attempt = 0; attempt < 30; attempt++) {
+            // Deliver repeatedly even after the first success: if a previous
+            // server was just killed by the starter, the manager may still
+            // hold the dying binder at the first delivery and its client
+            // library ignores the new one while the old still pings.
+            // Re-delivery a few seconds later (old binder dead by then)
+            // sticks. Attempts are cheap and stop after 3 successes.
+            int successes = 0;
+            for (int attempt = 0; attempt < 30 && successes < 3; attempt++) {
                 boolean delivered = false;
                 try {
                     for (int userId : UserManagerApis.getUserIdsNoThrow()) {
@@ -295,17 +302,24 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
                     LOGGER.e(tr, "manager binder delivery attempt failed");
                 }
                 if (delivered) {
-                    LOGGER.i("manager binder delivered");
-                    return;
+                    successes++;
+                    if (successes == 1) {
+                        LOGGER.i("manager binder delivered");
+                    }
+                } else {
+                    LOGGER.w("manager binder delivery attempt " + (attempt + 1) + " failed, retrying");
                 }
-                LOGGER.w("manager binder delivery attempt " + (attempt + 1) + " failed, retrying");
-                try {
-                    Thread.sleep(2_000);
-                } catch (InterruptedException e) {
-                    return;
+                if (successes < 3) {
+                    try {
+                        Thread.sleep(2_000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
                 }
             }
-            LOGGER.w("manager binder delivery gave up after retries");
+            if (successes == 0) {
+                LOGGER.w("manager binder delivery gave up after retries");
+            }
         }, "manager-delivery");
         thread.setDaemon(true);
         thread.start();
