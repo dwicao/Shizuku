@@ -1,18 +1,18 @@
 {
   "stable": {
-    "versionName": "13.12.1-dwicao",
-    "apkUrl": "https://github.com/dwicao/Shizuku/releases/download/v13.12.1-dwicao/shizuku-v13.12.1-dwicao-release.apk",
-    "sha256": "1be62e25490cd5e2889dce32546b36593497982250d248549d3402dc1099d25e",
+    "versionName": "13.12.2-dwicao",
+    "apkUrl": "https://github.com/dwicao/Shizuku/releases/download/v13.12.2-dwicao/shizuku-v13.12.2-dwicao-release.apk",
+    "sha256": "22a3bb598b46a674164ec7aec863d6d80ea302db24bb11a8424e2cbc0b5cd357",
     "variants": {
       "moe.dwicao.shizuku": {
-        "versionName": "13.12.1-dwicao",
-        "apkUrl": "https://github.com/dwicao/Shizuku/releases/download/v13.12.1-dwicao/shizuku-v13.12.1-dwicao-release.apk",
-        "sha256": "1be62e25490cd5e2889dce32546b36593497982250d248549d3402dc1099d25e"
+        "versionName": "13.12.2-dwicao",
+        "apkUrl": "https://github.com/dwicao/Shizuku/releases/download/v13.12.2-dwicao/shizuku-v13.12.2-dwicao-release.apk",
+        "sha256": "22a3bb598b46a674164ec7aec863d6d80ea302db24bb11a8424e2cbc0b5cd357"
       },
       "moe.shizuku.privileged.api": {
-        "versionName": "13.12.1-compat-dwicao",
-        "apkUrl": "https://github.com/dwicao/Shizuku/releases/download/v13.12.1-dwicao/shizuku-v13.12.1-compat-dwicao-release.apk",
-        "sha256": "5731d1c544cfd6a25b7c57c56ba94da6957ca9370d094db7343104c11c1f3928"
+        "versionName": "13.12.2-compat-dwicao",
+        "apkUrl": "https://github.com/dwicao/Shizuku/releases/download/v13.12.2-dwicao/shizuku-v13.12.2-compat-dwicao-release.apk",
+        "sha256": "c4bd43c0ada5f3bf9b79d558c57adcfe53da249dab6094aeaec7d928fab02b5a"
       }
     }
   },
