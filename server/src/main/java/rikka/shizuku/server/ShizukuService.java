@@ -149,17 +149,59 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         RishConfig.setLibraryPath(System.getProperty("shizuku.library.path"));
 
         Looper.prepareMainLooper();
-        new ShizukuService();
-        Looper.loop();
+        try {
+            new ShizukuService();
+        } catch (Throwable tr) {
+            // Previously any startup throwable killed the process with its
+            // output discarded — the reported "starter exits 0, then
+            // nothing ever happens". Log it (mirrored to the server log
+            // file) and exit with a distinctive code.
+            LOGGER.e(tr, "fatal: server failed to start");
+            System.exit(51);
+        }
+        try {
+            Looper.loop();
+        } catch (Throwable tr) {
+            LOGGER.e(tr, "fatal: main looper died");
+            System.exit(52);
+        }
     }
 
     private static void waitSystemService(String name) {
+        int waited = 0;
         while (ServiceManager.getService(name) == null) {
             try {
-                LOGGER.i("service " + name + " is not started, wait 1s.");
+                if (waited == 0 || waited % 10 == 0) {
+                    LOGGER.i("service " + name + " is not started, wait 1s. (waited " + waited + "s)");
+                }
+                waited++;
                 Thread.sleep(1000);
             } catch (InterruptedException e) {
                 LOGGER.w(e.getMessage(), e);
+            }
+        }
+    }
+
+    private static ApplicationInfo waitForManagerApplicationInfo(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        boolean logged = false;
+        while (true) {
+            ApplicationInfo ai = getManagerApplicationInfo();
+            if (ai != null) {
+                return ai;
+            }
+            if (!logged) {
+                LOGGER.w("manager app info not available yet (MANAGER_APPLICATION_ID="
+                        + MANAGER_APPLICATION_ID + "), retrying for up to " + timeoutMs + "ms");
+                logged = true;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return null;
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return getManagerApplicationInfo();
             }
         }
     }
@@ -187,8 +229,10 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         waitSystemService(Context.USER_SERVICE);
         waitSystemService(Context.APP_OPS_SERVICE);
 
-        ApplicationInfo ai = getManagerApplicationInfo();
+        ApplicationInfo ai = waitForManagerApplicationInfo(30_000);
         if (ai == null) {
+            LOGGER.e("fatal: manager app not found after retries (MANAGER_APPLICATION_ID="
+                    + MANAGER_APPLICATION_ID + "), exiting");
             System.exit(ServerConstants.MANAGER_APP_NOT_FOUND);
         }
 
@@ -208,19 +252,63 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         BinderSender.register(this);
 
         mainHandler.post(() -> {
-            restoreRuntimePermissions();
-            // Manager first, on the main thread: its binder drives the
-            // manager UI and permission flow, and the client sweep below
-            // can block for a long time on a single cached-frozen app's
-            // provider (synchronous binder call, no timeout). Previously
-            // the sweep ran before manager delivery on this same thread,
-            // so one frozen client starved the manager (stuck STARTING,
-            // "already starting" on every tap) and every queued client.
-            sendBinderToManager();
+            try {
+                restoreRuntimePermissions();
+            } catch (Throwable tr) {
+                LOGGER.e(tr, "restoreRuntimePermissions failed");
+            }
+            // Manager first: its binder drives the manager UI and permission
+            // flow, and the client sweep below can block for a long time on
+            // a single cached-frozen app's provider (synchronous binder
+            // call, no timeout). Previously the sweep ran before manager
+            // delivery on this same thread, so one frozen client starved
+            // the manager (stuck STARTING, "already starting" on every
+            // tap) and every queued client. A dedicated retry thread also
+            // covers a transient provider-not-ready at boot, which
+            // otherwise left the manager binder-less for the server's
+            // whole lifetime (no new observer event ever fires for it).
+            scheduleManagerDelivery();
         });
-        Thread sweep = new Thread(this::sendBinderToClient, "BinderSender-sweep");
+        Thread sweep = new Thread(() -> {
+            try {
+                sendBinderToClient();
+            } catch (Throwable tr) {
+                LOGGER.e(tr, "client sweep failed");
+            }
+        }, "BinderSender-sweep");
         sweep.setDaemon(true);
         sweep.start();
+    }
+
+    private void scheduleManagerDelivery() {
+        Thread thread = new Thread(() -> {
+            for (int attempt = 0; attempt < 30; attempt++) {
+                boolean delivered = false;
+                try {
+                    for (int userId : UserManagerApis.getUserIdsNoThrow()) {
+                        if (sendBinderToUserApp(this, MANAGER_APPLICATION_ID, userId)) {
+                            delivered = true;
+                            break;
+                        }
+                    }
+                } catch (Throwable tr) {
+                    LOGGER.e(tr, "manager binder delivery attempt failed");
+                }
+                if (delivered) {
+                    LOGGER.i("manager binder delivered");
+                    return;
+                }
+                LOGGER.w("manager binder delivery attempt " + (attempt + 1) + " failed, retrying");
+                try {
+                    Thread.sleep(2_000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+            LOGGER.w("manager binder delivery gave up after retries");
+        }, "manager-delivery");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Override

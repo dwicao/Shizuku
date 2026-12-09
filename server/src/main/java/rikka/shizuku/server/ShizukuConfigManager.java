@@ -50,6 +50,13 @@ public class ShizukuConfigManager extends ConfigManager {
         } catch (FileNotFoundException e) {
             LOGGER.i("no existing config file " + ATOMIC_FILE.getBaseFile() + "; starting empty");
             return new ShizukuConfig();
+        } catch (IOException e) {
+            // e.g. shizuku.json owned by the other uid (root- vs shell-started
+            // server sharing /data/user_de/0/com.android.shell). This used to
+            // propagate out of the constructor and kill the server silently
+            // before it ever delivered a binder.
+            LOGGER.e(e, "failed to open config file " + ATOMIC_FILE.getBaseFile() + "; starting empty");
+            return new ShizukuConfig();
         }
 
         ShizukuConfig config = null;

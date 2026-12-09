@@ -133,9 +133,21 @@ static void start_server(const char *path, const char *main_class, const char *p
             int fd = open("/dev/null", O_RDWR);
             if (fd != -1) {
                 dup2(fd, STDIN_FILENO);
+                if (fd > 2) close(fd);
+            }
+            // Send the server's stdout/stderr to a log file instead of
+            // /dev/null: a server that dies during startup (or hangs before
+            // delivering the binder) previously vanished without a trace.
+            // The manager tails this file when a start times out.
+            int logfd = open("/data/local/tmp/shizuku_server.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (logfd != -1) {
+                dup2(logfd, STDOUT_FILENO);
+                dup2(logfd, STDERR_FILENO);
+                if (logfd > 2) close(logfd);
+            } else if (fd != -1) {
                 dup2(fd, STDOUT_FILENO);
                 dup2(fd, STDERR_FILENO);
-                if (fd > 2) close(fd);
+                close(fd);
             }
             
             char ready = 1;

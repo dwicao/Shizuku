@@ -24,8 +24,12 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.AppConstants.EXTRA
 import moe.shizuku.manager.R
+import moe.shizuku.manager.ShizukuSettings
+import moe.shizuku.manager.adb.AdbClient
+import moe.shizuku.manager.adb.AdbKey
 import moe.shizuku.manager.adb.AdbKeyException
 import moe.shizuku.manager.adb.AdbStarter
+import moe.shizuku.manager.adb.PreferenceAdbKeyStore
 import moe.shizuku.manager.app.AppBarActivity
 import moe.shizuku.manager.utils.ShizukuStateMachine
 import moe.shizuku.manager.databinding.StarterActivityBinding
@@ -126,7 +130,37 @@ class ViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(handler) {
             if (root) startRoot()
             else AdbStarter.startAdb(appContext, port, { log(it) })
-            Starter.waitForBinder({ log(it) })
+            try {
+                Starter.waitForBinder({ log(it) })
+            } catch (e: TimeoutException) {
+                // The native starter exits 0 as soon as the server process
+                // is forked; if the binder never arrives the server died
+                // or hung during startup. Its log (stdout/stderr are
+                // redirected there by the starter) shows why.
+                logServerLogTail(root, port)
+                throw e
+            }
+        }
+    }
+
+    private suspend fun logServerLogTail(root: Boolean, port: Int) {
+        val tail = runCatching {
+            withContext(Dispatchers.IO) {
+                if (root) {
+                    Shell.cmd("tail -n 40 /data/local/tmp/shizuku_server.log").exec().out.joinToString("\n")
+                } else {
+                    val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
+                    val sb = StringBuilder()
+                    AdbClient("127.0.0.1", port, key).use { client ->
+                        client.connect()
+                        client.command("shell:tail -n 40 /data/local/tmp/shizuku_server.log") { sb.append(String(it)) }
+                    }
+                    sb.toString()
+                }
+            }
+        }.getOrDefault("")
+        if (tail.isNotBlank()) {
+            log("\n--- shizuku_server.log (tail) ---\n$tail")
         }
     }
 
