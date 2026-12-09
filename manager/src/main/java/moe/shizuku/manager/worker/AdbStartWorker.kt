@@ -203,14 +203,11 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
     companion object {
         fun enqueue(context: Context) {
-            val cb = Constraints.Builder()
-            if (EnvironmentUtils.isWifiRequired())
-                cb.setRequiredNetworkType(NetworkType.UNMETERED)
-            val constraints = cb.build()
-
-            val request = OneTimeWorkRequestBuilder<AdbStartWorker>()
-                .setConstraints(constraints)
-                .build()
+            // No network constraint: mDNS discovery is link-local and doWork
+            // handles absent Wi-Fi itself via discovery timeout + retry. An
+            // UNMETERED constraint deferred crash-restarts indefinitely on
+            // metered SSIDs (server stayed dead until manual start).
+            val request = OneTimeWorkRequestBuilder<AdbStartWorker>().build()
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 "adb_start_worker",

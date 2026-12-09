@@ -138,10 +138,21 @@ abstract class HomeActivity : AppBarActivity() {
         recyclerView.addEdgeSpacing(top = edgeSpacingV, bottom = edgeSpacingV, left = edgeSpacingH, right = edgeSpacingH)
 
         ShizukuStateMachine.addListener(stateListener)
+        handleIntentExtras(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        handleIntentExtras(intent)
+    }
+
+    /**
+     * Handles launch extras from cold start as well as onNewIntent, so a
+     * notification tap (e.g. Geto's "restart Shizuku" fallback) that spawns
+     * a fresh manager process still auto-starts the service instead of just
+     * opening the home screen.
+     */
+    private fun handleIntentExtras(intent: Intent?) {
         intent?.let {
             val showDialog = it.getBooleanExtra(HomeActivity.EXTRA_SHOW_PAIRING_DIALOG, false)
             if (showDialog) showAccessibilityDialog()
