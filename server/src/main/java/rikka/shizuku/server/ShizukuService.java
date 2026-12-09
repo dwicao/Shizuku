@@ -209,9 +209,18 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
 
         mainHandler.post(() -> {
             restoreRuntimePermissions();
-            sendBinderToClient();
+            // Manager first, on the main thread: its binder drives the
+            // manager UI and permission flow, and the client sweep below
+            // can block for a long time on a single cached-frozen app's
+            // provider (synchronous binder call, no timeout). Previously
+            // the sweep ran before manager delivery on this same thread,
+            // so one frozen client starved the manager (stuck STARTING,
+            // "already starting" on every tap) and every queued client.
             sendBinderToManager();
         });
+        Thread sweep = new Thread(this::sendBinderToClient, "BinderSender-sweep");
+        sweep.setDaemon(true);
+        sweep.start();
     }
 
     @Override
@@ -629,16 +638,18 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
                 .filter(pi -> ArraysKt.contains(pi.requestedPermissions, PERMISSION));
 
             LOGGER.i("sending binders");
-            packages
-                .parallel()
-                .forEach(pi -> {
-                    if (!sendBinderToUserApp(binder, pi.packageName, userId)) {
-                        // e.g. the app process was cached-frozen at sweep
-                        // time; retry with backoff instead of leaving this
-                        // client without a binder until its process dies.
-                        BinderSender.schedulePackageRetry(pi.packageName, userId);
-                    }
-                });
+            // One delivery thread per package (cached pool, see BinderSender):
+            // provider calls block indefinitely on frozen processes, so the
+            // common ForkJoinPool used here before let a few frozen apps
+            // starve every client queued behind them.
+            packages.forEach(pi -> BinderSender.submitDelivery(() -> {
+                if (!sendBinderToUserApp(binder, pi.packageName, userId)) {
+                    // e.g. the app process was cached-frozen at sweep
+                    // time; retry with backoff instead of leaving this
+                    // client without a binder until its process dies.
+                    BinderSender.schedulePackageRetry(pi.packageName, userId);
+                }
+            }));
             LOGGER.i("sent binders");
         } catch (Throwable tr) {
             LOGGER.e("exception when call getInstalledPackages", tr);

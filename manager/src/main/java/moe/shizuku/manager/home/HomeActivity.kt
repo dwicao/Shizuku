@@ -16,10 +16,12 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import moe.shizuku.manager.R
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.adb.AdbPairingService
+import moe.shizuku.manager.adb.AdbStarter
 import moe.shizuku.manager.app.AppBarActivity
 import moe.shizuku.manager.app.SnackbarHelper
 import moe.shizuku.manager.databinding.AboutDialogBinding
@@ -265,16 +267,22 @@ abstract class HomeActivity : AppBarActivity() {
                 true
             }
             R.id.action_stop -> {
-                if (ShizukuStateMachine.isRunning()) {
-                    MaterialAlertDialogBuilder(this)
-                        .setMessage(R.string.dialog_stop_message)
-                        .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
-                            ShizukuStateMachine.set(ShizukuStateMachine.State.STOPPING)
-                            runCatching { Shizuku.exit() }
+                // Stop must work from every state, not only RUNNING: a
+                // failed start can leave a zombie server process with no
+                // binder (state STARTING/CRASHED), where exit() cannot work
+                // and the old isRunning() gate silently did nothing.
+                MaterialAlertDialogBuilder(this)
+                    .setMessage(R.string.dialog_stop_message)
+                    .setPositiveButton(android.R.string.ok) { _: DialogInterface?, _: Int ->
+                        ShizukuStateMachine.set(ShizukuStateMachine.State.STOPPING)
+                        runCatching { if (Shizuku.pingBinder()) Shizuku.exit() }
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            runCatching { AdbStarter.killServer(this@HomeActivity) }
+                            ShizukuStateMachine.update()
                         }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
-                }
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
                 true
             }
             R.id.action_settings -> {

@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import com.topjohnwu.superuser.Shell
 import moe.shizuku.manager.R
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.adb.AdbClient
@@ -69,6 +70,31 @@ object AdbStarter {
             if (context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED)
                 Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 0)
         }
+    }
+
+    /**
+     * Best-effort hard kill of a (possibly zombie) shizuku_server process,
+     * for when the binder is dead or unresponsive and Shizuku.exit() cannot
+     * work: root shell when rooted, otherwise wireless-adb shell `pkill`.
+     *
+     * @return true if a kill command was issued.
+     */
+    suspend fun killServer(context: Context): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val rooted = runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+            if (rooted) {
+                Shell.cmd("pkill -9 -f shizuku_server").exec()
+                return@withContext true
+            }
+            val tcpPort = EnvironmentUtils.getAdbTcpPort()
+            if (tcpPort <= 0) return@withContext false
+            val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
+            AdbClient("127.0.0.1", tcpPort, key).use { client ->
+                connectWithRetry(client)
+                client.command("shell:pkill -9 -f shizuku_server")
+            }
+            true
+        }.getOrDefault(false)
     }
 
     suspend fun stopTcp(context: Context, port: Int) {

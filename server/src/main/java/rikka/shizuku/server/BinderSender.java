@@ -57,6 +57,26 @@ public class BinderSender {
                 return thread;
             });
 
+    // Binder delivery calls are synchronous provider transactions with no
+    // timeout: one to a cached-frozen app process blocks until it thaws.
+    // They must therefore never run on observer callback threads (that would
+    // exhaust the server binder pool and freeze every other call, including
+    // permission checks and exit()) nor on a small shared pool (one frozen
+    // app would starve the rest). Each attempt gets its own thread from this
+    // cached pool; a genuinely frozen attempt simply parks its thread until
+    // the app thaws, by which time delivery completes on its own.
+    private static final java.util.concurrent.ExecutorService DELIVERY_EXECUTOR =
+            Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "BinderSender-delivery");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    /** Runs a blocking binder-delivery attempt off any shared/binder thread. */
+    public static void submitDelivery(Runnable task) {
+        DELIVERY_EXECUTOR.execute(task);
+    }
+
     private static final ConcurrentHashMap<Integer, ScheduledFuture<?>> PENDING_RETRIES =
             new ConcurrentHashMap<>();
 
@@ -78,7 +98,8 @@ public class BinderSender {
                     return;
                 }
             }
-            attemptSendBinder(uid, pid);
+            // Never block the observer callback thread on a provider call.
+            submitDelivery(() -> attemptSendBinder(uid, pid));
         }
 
         @Override
@@ -103,7 +124,7 @@ public class BinderSender {
                     return;
                 }
             }
-            attemptSendBinder(uid, pid);
+            submitDelivery(() -> attemptSendBinder(uid, pid));
         }
     }
 
@@ -149,16 +170,10 @@ public class BinderSender {
                     return;
                 }
             }
-            // Recorded below only on success (see attemptSendBinder); a failed
+            // Recorded only on success (see attemptSendBinder); a failed
             // uid-based attempt is retried on the next uid event instead of a
             // timer, so we never resurrect a stopped app just to retry.
-            if (attemptSendBinder(uid, -1)) {
-                synchronized (UID_LIST) {
-                    if (!UID_LIST.contains(uid)) {
-                        UID_LIST.add(uid);
-                    }
-                }
-            }
+            submitDelivery(() -> attemptSendBinder(uid, -1));
         }
 
         private void uidGone(int uid) {
@@ -181,6 +196,20 @@ public class BinderSender {
      * @return true if the binder was handed to a client/manager provider.
      */
     private static boolean attemptSendBinder(int uid, int pid) {
+        // Duplicate attempts (several observer events raced) are cheap no-ops.
+        if (pid != -1) {
+            synchronized (ProcessObserver.PID_LIST) {
+                if (ProcessObserver.PID_LIST.contains(pid)) {
+                    return true;
+                }
+            }
+        } else {
+            synchronized (UidObserver.UID_LIST) {
+                if (UidObserver.UID_LIST.contains(uid)) {
+                    return true;
+                }
+            }
+        }
         boolean delivered = false;
         try {
             delivered = sendBinder(uid, pid);
@@ -195,6 +224,12 @@ public class BinderSender {
                     }
                 }
                 cancelRetry(pid);
+            } else {
+                synchronized (UidObserver.UID_LIST) {
+                    if (!UidObserver.UID_LIST.contains(uid)) {
+                        UidObserver.UID_LIST.add(uid);
+                    }
+                }
             }
         } else if (pid != -1) {
             LOGGER.d("binder delivery to pid %d failed, scheduling retry", pid);
@@ -214,22 +249,26 @@ public class BinderSender {
                 LOGGER.d("pid %d gone, cancel binder retry", pid);
                 return;
             }
-            boolean delivered = false;
-            try {
-                delivered = sendBinder(uid, pid);
-            } catch (Throwable tr) {
-                LOGGER.e(tr, "binder retry uid=%d pid=%d", uid, pid);
-            }
-            if (delivered) {
-                synchronized (ProcessObserver.PID_LIST) {
-                    if (!ProcessObserver.PID_LIST.contains(pid)) {
-                        ProcessObserver.PID_LIST.add(pid);
-                    }
+            // The blocking provider call runs on the delivery pool, not on
+            // one of the two scheduler threads.
+            submitDelivery(() -> {
+                boolean delivered = false;
+                try {
+                    delivered = sendBinder(uid, pid);
+                } catch (Throwable tr) {
+                    LOGGER.e(tr, "binder retry uid=%d pid=%d", uid, pid);
                 }
-                LOGGER.i("binder delivered to pid %d after retry", pid);
-            } else {
-                scheduleRetry(uid, pid, attempt + 1);
-            }
+                if (delivered) {
+                    synchronized (ProcessObserver.PID_LIST) {
+                        if (!ProcessObserver.PID_LIST.contains(pid)) {
+                            ProcessObserver.PID_LIST.add(pid);
+                        }
+                    }
+                    LOGGER.i("binder delivered to pid %d after retry", pid);
+                } else {
+                    scheduleRetry(uid, pid, attempt + 1);
+                }
+            });
         }, RETRY_DELAYS_MS[attempt], TimeUnit.MILLISECONDS);
         ScheduledFuture<?> previous = PENDING_RETRIES.put(pid, future);
         if (previous != null && !previous.isDone()) {
@@ -271,7 +310,7 @@ public class BinderSender {
         if (sShizukuService == null || attempt >= RETRY_DELAYS_MS.length) {
             return;
         }
-        RETRY_EXECUTOR.schedule(() -> {
+        RETRY_EXECUTOR.schedule(() -> submitDelivery(() -> {
             boolean delivered = false;
             try {
                 delivered = ShizukuService.sendBinderToUserApp(sShizukuService, packageName, userId);
@@ -283,7 +322,7 @@ public class BinderSender {
             } else {
                 schedulePackageAttempt(packageName, userId, attempt + 1);
             }
-        }, RETRY_DELAYS_MS[attempt], TimeUnit.MILLISECONDS);
+        }), RETRY_DELAYS_MS[attempt], TimeUnit.MILLISECONDS);
     }
 
     private static boolean sendBinder(int uid, int pid) throws RemoteException {

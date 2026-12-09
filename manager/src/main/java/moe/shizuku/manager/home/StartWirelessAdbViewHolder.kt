@@ -51,8 +51,17 @@ class StartWirelessAdbViewHolder(binding: HomeStartWirelessAdbBinding, root: Vie
 
         fun start (context: Context, scope: CoroutineScope) {
             if (ShizukuStateMachine.get() == ShizukuStateMachine.State.STARTING) {
-                Toast.makeText(context, context.getString(R.string.toast_shizuku_already_starting), Toast.LENGTH_SHORT).show()
-                return
+                if (!ShizukuStateMachine.isStartStale()) {
+                    Toast.makeText(context, context.getString(R.string.toast_shizuku_already_starting), Toast.LENGTH_SHORT).show()
+                    return
+                }
+                // Stale STARTING: the previous attempt failed without ever
+                // delivering a binder. Re-probe the real state instead of
+                // trapping the user on "already starting" forever; a
+                // genuinely running service needs no new start.
+                if (ShizukuStateMachine.update() == ShizukuStateMachine.State.RUNNING) {
+                    return
+                }
             }
 
             context.sendBroadcast(Intent(context, NotifCancelReceiver::class.java))
